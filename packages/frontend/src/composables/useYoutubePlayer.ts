@@ -14,6 +14,12 @@ import type {
   PlaybackSnapshot,
 } from "@/diagnostics/playbackReport";
 import { proxySegmentUrl } from "@/streaming/proxyUrl";
+import {
+  canPlayNativeType,
+  chooseProgressiveFormats,
+  hasMediaSource,
+  progressiveFormatMimeType,
+} from "@/streaming/mediaSupport";
 import { Constants } from "youtubei.js/web";
 import { useStoredVolume } from "@/composables/usePlayerStorage";
 import { playbackUnavailableMessage } from "@/lib/playbackAvailability";
@@ -185,6 +191,8 @@ export function useYoutubePlayer(
   /** Kept so it can be re-registered after the SABR adapter re-attaches. */
   let proxyFilter: Parameters<shaka.net.NetworkingEngine["registerRequestFilter"]>[0] | null = null;
   let manifestUrl: string | null = null;
+  /** Error listener for the native `<video src>` progressive fallback. */
+  let nativeErrorHandler: (() => void) | null = null;
 
   /** Coalesces the video and audio side's reload asks into one player request. */
   let reloadInFlight: Promise<void> | null = null;
@@ -419,6 +427,21 @@ export function useYoutubePlayer(
     );
   }
 
+  /** Apply the element-level playback defaults (shared by Shaka and native). */
+  function applyElementDefaults(element: HTMLMediaElement, defaults: PlaybackDefaults): void {
+    element.playbackRate = defaults.playbackRate;
+    element.loop = defaults.loop;
+    element.style.transform = defaults.mirror ? "scaleX(-1)" : "";
+    // A viewer who turned autoplay off gets the first frame, not sound.
+    if (defaults.autoplay) {
+      void element.play().catch(() => {
+        // Autoplay policy may still refuse; the bar is how they start it.
+      });
+    } else {
+      element.pause();
+    }
+  }
+
   /**
    * Apply the viewer's defaults to a freshly loaded video.
    *
@@ -467,19 +490,7 @@ export function useYoutubePlayer(
       }
 
       const element = shakaPlayer.getMediaElement();
-      if (element) {
-        element.playbackRate = defaults.playbackRate;
-        element.loop = defaults.loop;
-        element.style.transform = defaults.mirror ? "scaleX(-1)" : "";
-        // A viewer who turned autoplay off gets the first frame, not sound.
-        if (defaults.autoplay) {
-          void element.play().catch(() => {
-            // Autoplay policy may still refuse; the bar is how they start it.
-          });
-        } else {
-          element.pause();
-        }
-      }
+      if (element) applyElementDefaults(element, defaults);
     } catch (error) {
       // A default that does not fit this video must not stop it from playing.
       console.warn("[Player] Could not apply playback defaults:", error);
@@ -634,6 +645,308 @@ export function useYoutubePlayer(
     playbackRate.value = rate;
   }
 
+  function clearNativeErrorHandler(): void {
+    if (nativeErrorHandler && mediaElement.value) {
+      mediaElement.value.removeEventListener("error", nativeErrorHandler);
+    }
+    nativeErrorHandler = null;
+  }
+
+  /** Create the `<video>` once and keep the listeners that drive the UI state. */
+  function ensureMediaElement(): HTMLVideoElement {
+    if (mediaElement.value?.isConnected) return mediaElement.value;
+    clearNativeErrorHandler();
+    mediaElement.value = null;
+
+    const container = containerRef.value;
+    if (!container) throw new Error("Player container not found");
+
+    // Shaka v4 attach() requires an HTMLMediaElement, not a bare div.
+    const videoEl = document.createElement("video");
+    videoEl.autoplay = true;
+    // Browsers block unmuted autoplay without a user gesture, so give the
+    // user controls rather than silently sitting on a paused frame.
+    videoEl.controls = true;
+    videoEl.playsInline = true;
+    videoEl.style.width = "100%";
+    videoEl.style.height = "100%";
+    container.appendChild(videoEl);
+    mediaElement.value = videoEl;
+
+    // The player draws its own control bar (see PlayerControls.vue), so the
+    // native one would only duplicate it.
+    videoEl.controls = false;
+    videoEl.volume = volume.value;
+
+    const syncProgress = () => {
+      currentTime.value = videoEl.currentTime;
+      if (Number.isFinite(videoEl.duration)) duration.value = videoEl.duration;
+
+      let bufferedEnd = 0;
+      for (let index = 0; index < videoEl.buffered.length; index += 1) {
+        bufferedEnd = Math.max(bufferedEnd, videoEl.buffered.end(index));
+      }
+      buffered.value = bufferedEnd;
+    };
+
+    videoEl.addEventListener("timeupdate", syncProgress);
+    videoEl.addEventListener("progress", syncProgress);
+    videoEl.addEventListener("loadedmetadata", syncProgress);
+    videoEl.addEventListener("durationchange", syncProgress);
+    videoEl.addEventListener("play", () => {
+      paused.value = false;
+      state.value = "playing";
+    });
+    videoEl.addEventListener("pause", () => {
+      paused.value = true;
+      if (state.value !== "error") state.value = "paused";
+    });
+    videoEl.addEventListener("ratechange", () => {
+      playbackRate.value = videoEl.playbackRate;
+    });
+    videoEl.addEventListener("volumechange", () => {
+      volume.value = videoEl.volume;
+      muted.value = videoEl.muted;
+    });
+
+    return videoEl;
+  }
+
+  function resetNativeTrackState(): void {
+    qualityLevels.value = [];
+    autoQuality.value = true;
+    activeQualityId.value = null;
+    subtitleTracks.value = [];
+    activeSubtitleId.value = null;
+    audioTracks.value = [];
+    activeAudioId.value = null;
+    playbackRate.value = mediaElement.value?.playbackRate ?? playbackRate.value;
+  }
+
+  async function releaseShakaPlayer(): Promise<void> {
+    if (sabrAdapter) {
+      try {
+        sabrAdapter.dispose();
+      } catch {
+        // Already torn down; native playback must still proceed.
+      }
+      sabrAdapter = null;
+    } else if (playerAdapter) {
+      try {
+        playerAdapter.dispose();
+      } catch {
+        // Already torn down.
+      }
+    }
+    playerAdapter = null;
+    proxyFilter = null;
+    errorListenerAdded = false;
+    if (player.value) {
+      const oldPlayer = player.value;
+      player.value = null;
+      try {
+        await oldPlayer.destroy();
+      } catch {
+        // The player may already be destroyed by a container swap.
+      }
+    }
+  }
+
+  function progressiveUnavailableMessage(playability: any, hasPoToken: boolean): string {
+    const refusal = playbackUnavailableMessage(playability);
+    if (refusal) return refusal;
+    if (!hasPoToken) {
+      return "This browser has no Media Source Extensions and needs a progressive stream, but no PO token was available to load one.";
+    }
+    return "This browser has no Media Source Extensions and this video offers no progressive stream.";
+  }
+
+  /**
+   * Find muxed progressive formats for a video.
+   *
+   * The desktop WEB player response stopped including progressive `formats`
+   * for some videos while still offering only adaptive streams. The mobile
+   * web client still lists a muxed stream, so ask it before giving up.
+   */
+  async function resolveProgressiveFormats(
+    videoId: string,
+    innertube: any,
+    info: any,
+    poToken: string | null,
+  ): Promise<any[]> {
+    const formats = chooseProgressiveFormats<any>(info.streaming_data?.formats);
+    if (formats.length > 0) return formats;
+
+    try {
+      const mobileInfo = await innertube.getBasicInfo(videoId, {
+        client: "MWEB",
+        ...(poToken ? { po_token: poToken } : {}),
+      });
+      const mobileFormats = chooseProgressiveFormats<any>(mobileInfo.streaming_data?.formats);
+      if (mobileFormats.length > 0) {
+        playbackDiagnostics.pushEvent("manifest", "using mobile progressive formats", {
+          formats: mobileFormats.length,
+        });
+        return mobileFormats;
+      }
+    } catch (error: any) {
+      console.warn("[Player] Could not fetch mobile progressive formats:", error?.message || error);
+      playbackDiagnostics.pushEvent("manifest", "mobile progressive formats failed", {
+        error: error?.message,
+      });
+    }
+    return [];
+  }
+
+  /**
+   * Play a muxed progressive format directly in the `<video>` element.
+   *
+   * Used when the browser has no Media Source Extensions (Firefox with MSE
+   * disabled, older iOS WebKit): Shaka would otherwise hand the DASH manifest
+   * itself to the element, which fails with "No decoders for requested formats:
+   * application/dash+xml". Progressive streams lose adaptive quality and
+   * separate audio tracks, but they still play.
+   */
+  async function loadProgressiveVideo(
+    videoId: string,
+    innertube: any,
+    info: any,
+    loadOptions: LoadVideoOptions,
+    poToken: string | null,
+  ): Promise<void> {
+    const playability = info.playability_status;
+    const formats = await resolveProgressiveFormats(videoId, innertube, info, poToken);
+    if (currentVideoId !== videoId) return;
+    if (formats.length === 0) {
+      throw new Error(progressiveUnavailableMessage(playability, Boolean(poToken)));
+    }
+
+    const candidates = formats.filter((format) => {
+      const mimeType = progressiveFormatMimeType(format);
+      return !mimeType || canPlayNativeType(mimeType);
+    });
+    if (candidates.length === 0) {
+      const mimeTypes = [...new Set(formats.map(progressiveFormatMimeType).filter(Boolean))];
+      throw new Error(
+        `This browser cannot decode any progressive stream offered by this video${
+          mimeTypes.length > 0 ? ` (${mimeTypes.join(", ")})` : ""
+        }.`,
+      );
+    }
+
+    if (player.value || sabrAdapter) await releaseShakaPlayer();
+    const element = ensureMediaElement();
+    clearNativeErrorHandler();
+    element.removeAttribute("src");
+    element.load();
+
+    const playerClient = innertube.session?.player;
+    const startTime = await settleWithin(loadOptions.startTime, START_TIME_WAIT_MS);
+    const failures: string[] = [];
+
+    for (const format of candidates) {
+      if (currentVideoId !== videoId) return;
+      const mimeType = progressiveFormatMimeType(format);
+      let rawUrl = "";
+      try {
+        rawUrl =
+          typeof format.decipher === "function"
+            ? await format.decipher(playerClient)
+            : format.url || "";
+      } catch (error: any) {
+        failures.push(error?.message || String(error));
+        continue;
+      }
+      if (!rawUrl) {
+        failures.push(`could not resolve URL for itag ${format.itag ?? "unknown"}`);
+        continue;
+      }
+      if (currentVideoId !== videoId) return;
+
+      playbackDiagnostics.pushEvent("manifest", "loading progressive format", {
+        itag: format.itag ?? null,
+        mimeType: mimeType || null,
+        height: format.height ?? null,
+      });
+      console.log("[Player] Loading progressive video format...");
+
+      element.src = proxySegmentUrl(rawUrl);
+      element.load();
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const cleanup = () => {
+            element.removeEventListener("loadedmetadata", onLoaded);
+            element.removeEventListener("error", onError);
+          };
+          const onLoaded = () => {
+            cleanup();
+            resolve();
+          };
+          const onError = () => {
+            cleanup();
+            const mediaError = element.error;
+            reject(
+              new Error(
+                mediaError?.message ||
+                  `video element error (code ${mediaError?.code ?? "unknown"})`,
+              ),
+            );
+          };
+          if (element.error) {
+            onError();
+            return;
+          }
+          if (element.readyState >= HTMLMediaElement.HAVE_METADATA) {
+            cleanup();
+            resolve();
+            return;
+          }
+          element.addEventListener("loadedmetadata", onLoaded);
+          element.addEventListener("error", onError);
+        });
+      } catch (error: any) {
+        failures.push(error?.message || String(error));
+        element.removeAttribute("src");
+        element.load();
+        continue;
+      }
+      break;
+    }
+
+    if (currentVideoId !== videoId) return;
+    if (element.readyState < HTMLMediaElement.HAVE_METADATA) {
+      throw new Error(
+        `Could not play a progressive stream: ${failures.at(-1) ?? "no candidate loaded"}`,
+      );
+    }
+
+    if (startTime !== null && Number.isFinite(startTime) && startTime > 0) {
+      const limit = Number.isFinite(element.duration) ? element.duration : startTime;
+      element.currentTime = Math.min(Math.max(0, startTime), limit);
+    }
+
+    const onRuntimeError = () => {
+      if (currentVideoId !== videoId) return;
+      const mediaError = element.error;
+      const reason = mediaError?.message || "the browser could not decode the stream";
+      handlePlaybackError(new Error(`Progressive playback failed: ${reason}`), "video.error");
+    };
+    nativeErrorHandler = onRuntimeError;
+    element.addEventListener("error", onRuntimeError);
+
+    resetNativeTrackState();
+    loadedVideoId.value = videoId;
+    const defaults = options.defaults?.();
+    if (defaults) {
+      applyElementDefaults(element, defaults);
+      state.value = defaults.autoplay ? "playing" : "paused";
+    } else {
+      state.value = element.paused ? "paused" : "playing";
+    }
+    playbackDiagnostics.pushEvent("state", state.value);
+  }
+
   async function loadVideo(videoId: string, loadOptions: LoadVideoOptions = {}) {
     // The old video must not keep playing while the next one is fetched and
     // prepared; its media element is reused for the new manifest.
@@ -644,6 +957,8 @@ export function useYoutubePlayer(
     errorReport.value = null;
     currentVideoId = videoId;
     reloadInFlight = null;
+    clearNativeErrorHandler();
+    const mseAvailable = hasMediaSource();
     sabrSetup = {
       streamingUrl: "unknown",
       poToken: "unknown",
@@ -653,7 +968,7 @@ export function useYoutubePlayer(
     playbackDiagnostics.startVideo(videoId);
 
     try {
-      shaka.polyfill.installAll();
+      if (mseAvailable) shaka.polyfill.installAll();
 
       // 1. Get video info directly from YouTube.js (client-side). The session
       // and the PO token are independent, so start both at once; on a cold
@@ -704,6 +1019,11 @@ export function useYoutubePlayer(
         playabilityReason: playability?.reason,
       });
 
+      if (!mseAvailable) {
+        await loadProgressiveVideo(videoId, innertube, info, loadOptions, poToken);
+        return;
+      }
+
       if (!sd?.server_abr_streaming_url) {
         throw new Error(
           playbackUnavailableMessage(playability) ??
@@ -720,60 +1040,13 @@ export function useYoutubePlayer(
         await player.value.destroy();
         player.value = null;
         mediaElement.value = null;
+      } else if (!player.value && mediaElement.value && !mediaElement.value.isConnected) {
+        mediaElement.value = null;
       }
 
       // 2. Create Shaka player (once, reused across videos)
       if (!player.value) {
-        const container = containerRef.value;
-        if (!container) throw new Error("Player container not found");
-
-        // Shaka v4 attach() requires an HTMLMediaElement, not a bare div.
-        const videoEl = document.createElement("video");
-        videoEl.autoplay = true;
-        // Browsers block unmuted autoplay without a user gesture, so give the
-        // user controls rather than silently sitting on a paused frame.
-        videoEl.controls = true;
-        videoEl.playsInline = true;
-        videoEl.style.width = "100%";
-        videoEl.style.height = "100%";
-        container.appendChild(videoEl);
-        mediaElement.value = videoEl;
-
-        // The player draws its own control bar (see PlayerControls.vue), so the
-        // native one would only duplicate it.
-        videoEl.controls = false;
-        videoEl.volume = volume.value;
-
-        const syncProgress = () => {
-          currentTime.value = videoEl.currentTime;
-          if (Number.isFinite(videoEl.duration)) duration.value = videoEl.duration;
-
-          let bufferedEnd = 0;
-          for (let index = 0; index < videoEl.buffered.length; index += 1) {
-            bufferedEnd = Math.max(bufferedEnd, videoEl.buffered.end(index));
-          }
-          buffered.value = bufferedEnd;
-        };
-
-        videoEl.addEventListener("timeupdate", syncProgress);
-        videoEl.addEventListener("progress", syncProgress);
-        videoEl.addEventListener("loadedmetadata", syncProgress);
-        videoEl.addEventListener("durationchange", syncProgress);
-        videoEl.addEventListener("play", () => {
-          paused.value = false;
-          state.value = "playing";
-        });
-        videoEl.addEventListener("pause", () => {
-          paused.value = true;
-          if (state.value !== "error") state.value = "paused";
-        });
-        videoEl.addEventListener("ratechange", () => {
-          playbackRate.value = videoEl.playbackRate;
-        });
-        videoEl.addEventListener("volumechange", () => {
-          volume.value = videoEl.volume;
-          muted.value = videoEl.muted;
-        });
+        const videoEl = ensureMediaElement();
 
         console.log("[Player] Video element created, creating Shaka player...");
         player.value = new shaka.Player();
@@ -1030,6 +1303,7 @@ export function useYoutubePlayer(
   }
 
   onBeforeUnmount(() => {
+    clearNativeErrorHandler();
     mediaElement.value = null;
   });
 
