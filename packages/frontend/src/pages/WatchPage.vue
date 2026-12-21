@@ -60,6 +60,7 @@ const playerShell = useTemplateRef<HTMLElement>("playerShell");
 const {
   error: playerError,
   errorReport: playerErrorReport,
+  blockedByYouTube: playerBlockedByYouTube,
   state: playerState,
   loadedVideoId: playerVideoId,
   paused: playerPaused,
@@ -744,6 +745,7 @@ watch(() => route.query.v, loadVideo, { immediate: true });
                 v-if="playerError"
                 :message="playerError"
                 :report="playerErrorReport"
+                :blocked-by-you-tube="playerBlockedByYouTube"
               />
             </div>
           </div>

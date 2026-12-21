@@ -5,6 +5,7 @@ import { Readable } from "node:stream";
 import { Hono } from "hono";
 import { config } from "../config.js";
 import { DEFAULT_MAX_RESPONSE_HEADERS } from "../lib/httpText.js";
+import { proxyHeaders } from "../lib/proxyHeaders.js";
 import { logger } from "../lib/logger.js";
 
 /**
@@ -18,8 +19,7 @@ import { logger } from "../lib/logger.js";
  * Header handling follows kira's companion proxy
  * (https://github.com/LuanRT/kira — MIT, Copyright (c) 2025 LuanRT; see
  * docs/NOTICE.md): YouTube.js serialises the headers it wants into `__headers` (the
- * browser cannot send some of them), we replay those, then overlay the headers
- * the browser *did* send (Range, User-Agent, Authorization).
+ * browser cannot send some of them). These take precedence over browser defaults.
  *
  * Request bodies are buffered rather than streamed. Chromium only supports
  * streamed request uploads over HTTP/2, so forwarding a ReadableStream here
@@ -47,27 +47,6 @@ const upstreamAgent = new Agent({ keepAlive: true });
 /** Query params that control the proxy itself, not the upstream request. */
 const CONTROL_PARAMS = new Set(["__host", "__headers"]);
 
-/** Browser/hop-by-hop headers that must not be forwarded upstream. */
-const STRIP_REQUEST_HEADERS = new Set([
-  "host",
-  "connection",
-  "keep-alive",
-  "proxy-authenticate",
-  "proxy-authorization",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "origin",
-  "referer",
-  "content-length",
-  "accept-encoding",
-  "sec-fetch-site",
-  "sec-fetch-mode",
-  "sec-fetch-dest",
-  "sec-fetch-user",
-]);
-
 /**
  * Only a small whitelist of response headers is forwarded. `content-length`
  * and `content-encoding` are deliberately omitted: fetch() transparently
@@ -80,12 +59,12 @@ const PASS_RESPONSE_HEADERS = [
   "content-range",
 ];
 
-proxy.all("*", async (c) => {
-  const requestUrl = new URL(c.req.url);
+proxy.all("*", async (context) => {
+  const requestUrl = new URL(context.req.url);
   const host = requestUrl.searchParams.get("__host");
 
   if (!host) {
-    return c.text(
+    return context.text(
       "Request is formatted incorrectly. Please include __host in the query string.",
       400,
     );
@@ -98,24 +77,12 @@ proxy.all("*", async (c) => {
     if (!CONTROL_PARAMS.has(key)) upstreamUrl.searchParams.set(key, value);
   });
 
-  // Replay the headers YouTube.js serialised into __headers first, then
-  // overlay the real request headers on top.
-  const headers = new Headers();
-
-  const encodedHeaders = requestUrl.searchParams.get("__headers");
-  if (encodedHeaders) {
-    try {
-      const pairs = JSON.parse(encodedHeaders) as [string, string][];
-      for (const [key, value] of pairs) headers.set(key, value);
-    } catch {
-      logger.warn("proxy: ignoring malformed __headers");
-    }
+  let headers: Headers;
+  try {
+    headers = proxyHeaders(context.req.raw.headers, requestUrl.searchParams.get("__headers"));
+  } catch {
+    return context.text("Invalid proxy headers", 400);
   }
-
-  c.req.raw.headers.forEach((value, key) => {
-    if (STRIP_REQUEST_HEADERS.has(key.toLowerCase())) return;
-    headers.set(key, value);
-  });
 
   if (host.includes("youtube")) {
     headers.set("origin", "https://www.youtube.com");
@@ -123,14 +90,14 @@ proxy.all("*", async (c) => {
   }
 
   let body: Buffer | undefined;
-  if (c.req.method !== "GET" && c.req.method !== "HEAD") {
-    body = Buffer.from(await c.req.arrayBuffer());
+  if (context.req.method !== "GET" && context.req.method !== "HEAD") {
+    body = Buffer.from(await context.req.arrayBuffer());
   }
 
   try {
     const upstream = await requestUpstream(
       upstreamUrl,
-      c.req.method,
+      context.req.method,
       Object.fromEntries(headers),
       body,
     );
@@ -147,7 +114,7 @@ proxy.all("*", async (c) => {
     });
   } catch (err) {
     logger.error({ err, url: upstreamUrl.toString() }, "proxy request failed");
-    return c.text("Proxy request failed", 502);
+    return context.text("Proxy request failed", 502);
   }
 });
 

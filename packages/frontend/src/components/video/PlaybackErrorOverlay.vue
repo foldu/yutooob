@@ -12,7 +12,12 @@ import { useToast } from "@/composables/useToast";
  * The text is the same block that `console.error` received and that
  * `window.__yutooobPlaybackError` holds.
  */
-const props = defineProps<{ message: string; report: string | null }>();
+const props = defineProps<{
+  message: string;
+  report: string | null;
+  /** YouTube's bot check on this server: the player works, so no bug report is wanted. */
+  blockedByYouTube?: boolean;
+}>();
 
 const copied = ref(false);
 const toast = useToast();
@@ -63,11 +68,23 @@ async function copyReport(): Promise<void> {
     class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/85 p-4 text-center text-sm"
     data-testid="player-error-overlay"
   >
-    <p class="text-destructive">{{ message }}</p>
-    <p class="max-w-xl text-xs text-white/70">
-      Copy the report below and paste it into a bug report or an AI coding agent. It includes the
-      build commit, the Shaka error and the player state, with tokens redacted.
-    </p>
+    <template v-if="blockedByYouTube">
+      <p class="text-base font-medium text-white" data-testid="player-blocked-title">
+        YouTube is blocking this server
+      </p>
+      <p class="max-w-xl text-white/80">{{ message }}</p>
+      <p class="max-w-xl text-xs text-white/70">
+        YouTube currently sends no video to this server's network. The block is on YouTube's side
+        and usually lifts after a while; the player itself needs no fix.
+      </p>
+    </template>
+    <template v-else>
+      <p class="text-destructive">{{ message }}</p>
+      <p class="max-w-xl text-xs text-white/70">
+        Copy the report below and paste it into a bug report or an AI coding agent. It includes the
+        build commit, the Shaka error and the player state, with tokens redacted.
+      </p>
+    </template>
 
     <Button
       variant="secondary"

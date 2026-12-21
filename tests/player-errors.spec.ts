@@ -10,6 +10,17 @@ test("the player overlay shows YouTube's bot-check reason", async ({ page }) => 
     route.fulfill({ json: { token: "stub-token" } }),
   );
 
+  await page.route("**/api/youtube/video/**", (route) => route.fulfill({ json: null }));
+  // The stubbed player response needs no signature timestamp or live player script.
+  await page.route("**/src/composables/useInnertube.ts*", async (route) => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace(
+      "Innertube.create({",
+      "Innertube.create({ retrieve_player: false,",
+    );
+    await route.fulfill({ response, body });
+  });
+
   await page.route("**/api/proxy/**", async (route) => {
     const request = route.request();
     if (request.method() !== "POST") return route.continue();
@@ -34,7 +45,11 @@ test("the player overlay shows YouTube's bot-check reason", async ({ page }) => 
 
   await page.goto("/watch?v=J2aJlb-bmuM");
 
-  await expect(page.getByTestId("player-error-overlay")).toContainText(
-    'YouTube is blocking playback with a bot check: "Sign in to confirm you’re not a bot". Try again later or from a different network.',
+  const overlay = page.getByTestId("player-error-overlay");
+  await expect(overlay.getByTestId("player-blocked-title")).toHaveText(
+    "YouTube is blocking this server",
+  );
+  await expect(overlay).toContainText(
+    'YouTube is blocking this server with a bot check: "Sign in to confirm you’re not a bot". The player is not broken. Try again later.',
   );
 });

@@ -23,7 +23,7 @@ import {
 } from "@/streaming/mediaSupport";
 import { Constants } from "youtubei.js/web";
 import { useStoredVolume } from "@/composables/usePlayerStorage";
-import { playbackUnavailableMessage } from "@/lib/playbackAvailability";
+import { playbackRefusal, YouTubeBlockedError } from "@/lib/playbackAvailability";
 
 export type PlayerState = "idle" | "loading" | "playing" | "paused" | "error";
 
@@ -162,6 +162,8 @@ export function useYoutubePlayer(
    * the player reports; shown by the watch page's overlay.
    */
   const errorReport = ref<string | null>(null);
+  /** The current error is YouTube blocking this server, not a player failure. */
+  const blockedByYouTube = ref(false);
 
   /** One selectable video rendition, as listed by the player's quality menu. */
   const qualityLevels = ref<QualityLevel[]>([]);
@@ -279,6 +281,7 @@ export function useYoutubePlayer(
     // Set the error state first so the report's snapshot describes the state
     // the user saw (state: error), not the one before the failure.
     error.value = shakaErrorMessage(thrown);
+    blockedByYouTube.value = thrown instanceof YouTubeBlockedError;
     state.value = "error";
     playbackDiagnostics.pushEvent("error", source);
     const capture = playbackDiagnostics.capture(thrown, capturePlaybackSnapshot(), source);
@@ -760,13 +763,17 @@ export function useYoutubePlayer(
     }
   }
 
-  function progressiveUnavailableMessage(playability: any, hasPoToken: boolean): string {
-    const refusal = playbackUnavailableMessage(playability);
+  function progressiveUnavailableError(playability: any, hasPoToken: boolean): Error {
+    const refusal = playbackRefusal(playability);
     if (refusal) return refusal;
     if (!hasPoToken) {
-      return "This browser has no Media Source Extensions and needs a progressive stream, but no PO token was available to load one.";
+      return new Error(
+        "This browser has no Media Source Extensions and needs a progressive stream, but no PO token was available to load one.",
+      );
     }
-    return "This browser has no Media Source Extensions and this video offers no progressive stream.";
+    return new Error(
+      "This browser has no Media Source Extensions and this video offers no progressive stream.",
+    );
   }
 
   /**
@@ -827,7 +834,7 @@ export function useYoutubePlayer(
     const formats = await resolveProgressiveFormats(videoId, innertube, info, poToken);
     if (signal.aborted) return;
     if (formats.length === 0) {
-      throw new Error(progressiveUnavailableMessage(playability, Boolean(poToken)));
+      throw progressiveUnavailableError(playability, Boolean(poToken));
     }
 
     const candidates = formats.filter((format) => {
@@ -974,6 +981,7 @@ export function useYoutubePlayer(
     loadedVideoId.value = null;
     error.value = null;
     errorReport.value = null;
+    blockedByYouTube.value = false;
     const controller = new AbortController();
     const { signal } = controller;
     currentLoad = { videoId, controller };
@@ -1053,9 +1061,9 @@ export function useYoutubePlayer(
       }
 
       if (!sd?.server_abr_streaming_url) {
-        throw new Error(
-          playbackUnavailableMessage(playability) ??
-            "No SABR streaming data available for this video",
+        throw (
+          playbackRefusal(playability) ??
+          new Error("No SABR streaming data available for this video")
         );
       }
 
@@ -1395,6 +1403,7 @@ export function useYoutubePlayer(
     mediaElement,
     error,
     errorReport,
+    blockedByYouTube,
     state,
     loadedVideoId,
     qualityLevels,
