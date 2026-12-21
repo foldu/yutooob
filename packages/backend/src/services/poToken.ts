@@ -66,25 +66,8 @@ export const ATTESTED_INTEGRITY_TOKEN_BYTES = 66;
 /** How often a fresh BotGuard VM is tried when the API answers non-attested. */
 const MINTER_ATTEMPTS = 8;
 
-/**
- * Building a minter takes one to two seconds (watch page, then up to
- * `MINTER_ATTEMPTS` BotGuard runs), and a viewer used to wait for it on the
- * first video after a restart and again every hour. The next minter is built in
- * the background instead, this long before the current one expires.
- */
-const RENEW_BEFORE_EXPIRY_MS = 10 * 60 * 1000;
-
-/** How soon a background build retries after a non-attested or failed one. */
-const RENEW_RETRY_MS = 2 * 60 * 1000;
-
-/** Background renewal stops after this long without a token request. */
-const KEEP_WARM_MS = 12 * 60 * 60 * 1000;
-
-/**
- * Any public watch page carries a usable challenge, and a minter mints for
- * every video. This one is YouTube's first upload, so it is not going away.
- */
-const WARMUP_VIDEO_ID = "jNQXAC9IVRw";
+// Retry a degraded minter only when another video needs a token.
+const DEGRADED_MINTER_TTL_MS = 2 * 60 * 1000;
 
 interface CachedToken {
   token: string;
@@ -105,8 +88,6 @@ interface Challenge {
 interface Minter {
   mint(videoId: string): Promise<string>;
   expiresAt: number;
-  /** Whether the integrity token behind this minter was the attested variant. */
-  attested: boolean;
 }
 
 interface IntegrityTokenData {
@@ -125,8 +106,6 @@ let minterPromise: Promise<Minter> | null = null;
 /** Bumped when a minter is discarded, so an in-flight build cannot revive it. */
 let minterGeneration = 0;
 let dom: JSDOM | null = null;
-let renewTimer: ReturnType<typeof setTimeout> | null = null;
-let lastRequestAt = 0;
 
 /** Name the installed BotGuard interpreter publishes on the global object. */
 let vmGlobalName: string | null = null;
@@ -318,10 +297,10 @@ function mintingTtlMs(estimatedTtlSecs: number): number {
 }
 
 function makeMinter(webPoMinter: WebPoMinter, estimatedTtlSecs: number, attested: boolean): Minter {
+  const lifetime = mintingTtlMs(estimatedTtlSecs);
   return {
     mint: (contentId: string) => webPoMinter.mintAsWebsafeString(contentId),
-    expiresAt: Date.now() + mintingTtlMs(estimatedTtlSecs),
-    attested,
+    expiresAt: Date.now() + (attested ? lifetime : Math.min(lifetime, DEGRADED_MINTER_TTL_MS)),
   };
 }
 
@@ -381,24 +360,13 @@ async function createMinter(videoId: string): Promise<Minter> {
 
 async function getMinter(videoId: string): Promise<Minter> {
   if (minter && minter.expiresAt > Date.now()) return minter;
-  return buildMinter(videoId);
-}
-
-function buildMinter(videoId: string): Promise<Minter> {
   if (minterPromise) return minterPromise;
 
   const generation = minterGeneration;
   const request = createMinter(videoId)
     .then((created) => {
-      if (generation !== minterGeneration) return created;
-      // A background build that came back non-attested must not replace a
-      // working attested minter.
-      const keepCurrent = !created.attested && minter?.attested && minter.expiresAt > Date.now();
-      if (!keepCurrent) minter = created;
-      scheduleRenewal(
-        created.attested ? created.expiresAt - RENEW_BEFORE_EXPIRY_MS - Date.now() : RENEW_RETRY_MS,
-      );
-      return keepCurrent ? minter! : created;
+      if (generation === minterGeneration) minter = created;
+      return created;
     })
     .finally(() => {
       // A discarded build must not clear the promise of the build that
@@ -407,30 +375,6 @@ function buildMinter(videoId: string): Promise<Minter> {
     });
   minterPromise = request;
   return request;
-}
-
-function scheduleRenewal(delayMs: number): void {
-  if (renewTimer) clearTimeout(renewTimer);
-  renewTimer = setTimeout(renewInBackground, Math.max(0, delayMs));
-  renewTimer.unref?.();
-}
-
-function renewInBackground(): void {
-  renewTimer = null;
-  if (Date.now() - lastRequestAt > KEEP_WARM_MS) return;
-  buildMinter(WARMUP_VIDEO_ID).catch((err) => {
-    logger.warn({ err }, "PO token minter renewal failed");
-    scheduleRenewal(RENEW_RETRY_MS);
-  });
-}
-
-/**
- * Build the first minter at startup, so the first video after a restart does
- * not wait for BotGuard.
- */
-export function warmPoTokens(): void {
-  lastRequestAt = Date.now();
-  renewInBackground();
 }
 
 /**
@@ -470,11 +414,10 @@ export async function getPoToken(
   options: { refresh?: boolean } = {},
 ): Promise<string | null> {
   const now = Date.now();
-  lastRequestAt = now;
   if (options.refresh) {
     const refused = tokens.get(videoId);
     tokens.delete(videoId);
-    // A minter renewed in the background since then is not the one that failed.
+    // A replacement minter is not the one that failed.
     if (!refused || refused.mintedBy === minter) discardMinter();
   }
   const cached = tokens.get(videoId);

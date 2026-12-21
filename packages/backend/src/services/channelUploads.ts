@@ -1,6 +1,7 @@
 import { desc, inArray, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { channelUploads, channelVideos } from "../db/schema.js";
+import { createChannelRefreshQueue } from "../lib/channelRefreshQueue.js";
 import { decodeHtmlEntities } from "../lib/htmlEntities.js";
 import { logger } from "../lib/logger.js";
 import type { NormalizedVideo } from "../lib/normalize.js";
@@ -31,7 +32,7 @@ const CHANNEL_UPLOADS_ERROR_TTL_MS = 6 * 60 * 60 * 1000;
 const CHANNEL_UPLOADS_ITEMS = 30;
 
 /** How many channels to refresh from upstream at once. */
-const REFRESH_CONCURRENCY = 12;
+const REFRESH_CONCURRENCY = 4;
 
 /** SQLite binds one parameter per array entry; keep queries well under the limit. */
 const QUERY_CHUNK = 400;
@@ -200,12 +201,6 @@ async function recordFailures(failures: [string, string][]): Promise<void> {
   }
 }
 
-/**
- * Fetches in flight, so two page loads — or a page load racing a background
- * refresh — share one upstream request per channel rather than doubling them.
- */
-const inflight = new Map<string, Promise<NormalizedVideo[] | string>>();
-
 async function fetchUploads(channelId: string): Promise<NormalizedVideo[] | string> {
   try {
     const feed = await getChannelFeed(channelId);
@@ -216,50 +211,26 @@ async function fetchUploads(channelId: string): Promise<NormalizedVideo[] | stri
   }
 }
 
-/**
- * Refresh these channels from upstream, `REFRESH_CONCURRENCY` at a time, and
- * persist the result. Resolves with whatever it could fetch; failures are
- * recorded as a backoff rather than thrown.
- */
-export async function refreshChannelUploads(
-  channelIds: string[],
-): Promise<Map<string, NormalizedVideo[]>> {
-  const unique = [...new Set(channelIds)];
-  const refreshed = new Map<string, NormalizedVideo[]>();
-  const failures: [string, string][] = [];
-
-  for (const chunk of chunked(unique, REFRESH_CONCURRENCY)) {
-    const settled = await Promise.allSettled(
-      chunk.map((channelId) => {
-        const existing = inflight.get(channelId);
-        if (existing) return existing;
-
-        const request = fetchUploads(channelId).finally(() => inflight.delete(channelId));
-        inflight.set(channelId, request);
-        return request;
-      }),
-    );
-
+export const refreshChannelUploads = createChannelRefreshQueue(
+  REFRESH_CONCURRENCY,
+  async (channelIds) => {
+    const uploads = await Promise.all(channelIds.map(fetchUploads));
     const writable: [string, NormalizedVideo[]][] = [];
-    for (const [index, result] of settled.entries()) {
-      const channelId = chunk[index]!;
-      const value = result.status === "fulfilled" ? result.value : result.reason;
-      if (Array.isArray(value)) writable.push([channelId, value]);
-      else failures.push([channelId, String(value)]);
+    const failures: [string, string][] = [];
+    for (const [index, result] of uploads.entries()) {
+      const channelId = channelIds[index]!;
+      if (Array.isArray(result)) writable.push([channelId, result]);
+      else failures.push([channelId, result]);
     }
-
-    for (const [channelId, items] of writable) refreshed.set(channelId, items);
 
     try {
       await writeUploads(writable);
-      await recordFailures(failures.splice(0));
+      await recordFailures(failures);
     } catch (err) {
       logger.error({ err }, "channel uploads: could not persist refresh");
     }
-  }
-
-  return refreshed;
-}
+  },
+);
 
 /**
  * Fill in the cache for channels that have no row yet, in the background. Called

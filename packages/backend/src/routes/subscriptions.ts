@@ -84,7 +84,6 @@ async function collectRecent(subs: SubscriptionView[]): Promise<FeedSnapshot> {
     // already stored instead of keeping the page blank for the whole sweep.
     const refresh = refreshChannelUploads(missing).catch((err) => {
       logger.warn({ err }, "subscription feed: cold refresh failed");
-      return new Map<string, NormalizedVideo[]>();
     });
     refreshing = !(await Promise.race([
       refresh.then(() => true),
