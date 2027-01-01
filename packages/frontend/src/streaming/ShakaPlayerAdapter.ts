@@ -129,6 +129,16 @@ const MAX_RELOAD_ATTEMPTS = 2;
 const DRAIN_STALL_TIMEOUT_MS = 15_000;
 
 /**
+ * A request that delivers no bytes for this long is dead: iOS drops the sockets
+ * of a suspended tab without failing the fetch. Shaka's own 30 s timeout is
+ * longer than the buffer usually lasts.
+ */
+const REQUEST_IDLE_TIMEOUT_MS = 10_000;
+
+/** How many times a dead or interrupted request is rebuilt and sent again. */
+const MAX_INTERRUPTED_ATTEMPTS = 2;
+
+/**
  * A SABR request on the network for one format. Its response usually carries
  * the next segments of that format too, so later requests for the format wait
  * for it instead of downloading the same readahead in parallel.
@@ -196,6 +206,13 @@ class SabrAttestation extends Error {
 class SabrEmptyResponse extends Error {
   constructor(readonly reason: string) {
     super(reason);
+  }
+}
+
+/** The connection died before the response delivered the requested segment. */
+class SabrInterrupted extends Error {
+  constructor() {
+    super("SABR response was interrupted");
   }
 }
 
@@ -712,6 +729,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
     // narrowing them to their initial values.
     let selection = null as SabrSegmentSelection | null;
     let readDone = false as boolean;
+    let interrupted = false as boolean;
 
     /** Drain the terminal parts the processor produced for the last chunk. */
     const collectSegments = () => {
@@ -759,7 +777,10 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
     let stallTimer: ReturnType<typeof setTimeout> | undefined;
     const armStallTimer = () => {
       clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => abortController.abort(), DRAIN_STALL_TIMEOUT_MS);
+      stallTimer = setTimeout(
+        () => abortController.abort(),
+        selection ? DRAIN_STALL_TIMEOUT_MS : REQUEST_IDLE_TIMEOUT_MS,
+      );
     };
 
     let answering = false;
@@ -775,12 +796,13 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
           reportProgress(true);
           resolveAnswered();
         }
-        armStallTimer();
       }
+      armStallTimer();
       if (inflight) this.notifyInflight(inflight);
     };
 
     const read = async () => {
+      armStallTimer();
       try {
         if (!response.body) {
           const buffer = new Uint8Array(await response.arrayBuffer());
@@ -795,6 +817,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
               readObj = await reader.read();
             } catch {
               // Aborting the request while reading surfaces as a read error.
+              interrupted = true;
               break;
             }
 
@@ -845,6 +868,9 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
       // belongs to this request.
       await reading;
       if (!selection) selection = selectSabrSegment(requestMetadata, segments);
+      if (!selection.data?.byteLength && (interrupted || abortController.signal.aborted)) {
+        throw new SabrInterrupted();
+      }
     }
 
     if (selection.data?.byteLength) {
@@ -1106,6 +1132,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
     let requestMetadata: SabrRequestMetadata | undefined;
     let attestationAttempts = 0;
     let reloadAttempts = 0;
+    let interruptedAttempts = 0;
     let inflight: InflightRequest | null = null;
 
     try {
@@ -1213,9 +1240,22 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
       // instead of failing the segment. An attestation ask is different: the
       // request itself has to be rebuilt, so a retry there replaces the body.
       for (let attempt = 0; ; attempt += 1) {
+        // Each attempt gets its own controller: giving up on a dead connection
+        // must not cancel the request Shaka is waiting for.
+        const attemptController = new AbortController();
+        const abortAttempt = () => attemptController.abort();
+        if (abortController.signal.aborted) abortAttempt();
+        else abortController.signal.addEventListener("abort", abortAttempt, { once: true });
+        const headersTimer = requestMetadata
+          ? setTimeout(abortAttempt, REQUEST_IDLE_TIMEOUT_MS)
+          : undefined;
         try {
           playbackDiagnostics.noteSegmentRequest(currentUri, requestTypeName(requestType), attempt);
-          const response = await fetchFn(currentUri, currentInit);
+          const response = await fetchFn(currentUri, {
+            ...currentInit,
+            signal: attemptController.signal,
+          });
+          clearTimeout(headersTimer);
           playbackDiagnostics.noteSegmentResponse(currentUri, response.status);
           headersReceived(headersToGenericObject(response.headers));
 
@@ -1228,7 +1268,7 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
                 request,
                 requestType,
                 progressUpdated,
-                abortController,
+                attemptController,
                 minBytes,
                 inflight,
               );
@@ -1273,6 +1313,28 @@ export class ShakaPlayerAdapter implements SabrPlayerAdapter {
             arrayBuffer,
           });
         } catch (error) {
+          clearTimeout(headersTimer);
+          const connectionDied =
+            error instanceof SabrInterrupted || attemptController.signal.aborted;
+          if (
+            connectionDied &&
+            !abortController.signal.aborted &&
+            interruptedAttempts < MAX_INTERRUPTED_ATTEMPTS &&
+            this.requestSnapshots.has(request)
+          ) {
+            interruptedAttempts += 1;
+            playbackDiagnostics.noteSabrStatus("interrupted-retry", {
+              url: currentUri,
+              attempt: interruptedAttempts,
+            });
+            const rebuilt = await this.rebuildRequest(request, abortController);
+            if (rebuilt) {
+              currentUri = rebuilt.uri;
+              currentInit = rebuilt.init;
+              requestMetadata = this.requestMetadataManager?.getRequestMetadata(currentUri);
+              continue;
+            }
+          }
           if (error instanceof SabrBackoff && attempt < MAX_BACKOFF_ATTEMPTS - 1) {
             this.stats.backoffRetries += 1;
             playbackDiagnostics.noteBackoff(error.delayMs, attempt + 1);

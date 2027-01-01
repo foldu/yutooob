@@ -162,3 +162,14 @@ test("startup hold retries stop at the limit and report the failure", async ({ p
     inits: 3,
   });
 });
+
+test("Try again loads the failed video again", async ({ page }) => {
+  await openPendingManifest(page);
+  await page.evaluate(() => (window as any).pendingManifests[0].reject(new Error("lost")));
+  const overlay = page.getByTestId("player-error-overlay");
+  await expect(overlay).toContainText("lost");
+
+  await overlay.getByTestId("retry-playback").click();
+  await page.waitForFunction(() => (window as any).pendingManifests.length === 2);
+  await expect(overlay).toHaveCount(0);
+});

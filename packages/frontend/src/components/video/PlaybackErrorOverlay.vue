@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from "vue";
-import { Check, Copy } from "@lucide/vue";
+import { Check, Copy, RotateCcw } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/composables/useToast";
 
@@ -18,6 +18,8 @@ const props = defineProps<{
   /** YouTube's bot check on this server: the player works, so no bug report is wanted. */
   blockedByYouTube?: boolean;
 }>();
+
+const emit = defineEmits<{ retry: [] }>();
 
 const copied = ref(false);
 const toast = useToast();
@@ -86,19 +88,26 @@ async function copyReport(): Promise<void> {
       </p>
     </template>
 
-    <Button
-      variant="secondary"
-      size="sm"
-      data-testid="copy-playback-error"
-      :disabled="!report"
-      @click="copyReport"
-    >
-      <Check v-if="copied" :size="14" />
-      <Copy v-else :size="14" />
-      <span aria-live="polite">{{ copied ? "Copied!" : "Copy error details" }}</span>
-    </Button>
+    <div class="flex flex-wrap justify-center gap-2">
+      <Button size="sm" data-testid="retry-playback" @click="emit('retry')">
+        <RotateCcw :size="14" />
+        Try again
+      </Button>
 
-    <details class="w-full max-w-2xl text-left" data-testid="playback-error-details">
+      <Button
+        variant="secondary"
+        size="sm"
+        data-testid="copy-playback-error"
+        :disabled="!report"
+        @click="copyReport"
+      >
+        <Check v-if="copied" :size="14" />
+        <Copy v-else :size="14" />
+        <span aria-live="polite">{{ copied ? "Copied!" : "Copy error details" }}</span>
+      </Button>
+    </div>
+
+    <details class="w-full max-w-2xl text-left max-sm:hidden" data-testid="playback-error-details">
       <summary class="cursor-pointer text-xs text-white/70">Show playback report</summary>
       <pre
         class="mt-2 max-h-48 overflow-auto rounded bg-black/60 p-2 text-[10px] leading-tight whitespace-pre-wrap break-words text-white/80"
@@ -106,7 +115,7 @@ async function copyReport(): Promise<void> {
         >{{ report }}</pre>
     </details>
 
-    <p class="text-[10px] text-white/50">
+    <p class="text-[10px] text-white/50 max-sm:hidden">
       Also available in devtools as <code>copy(window.__yutooobPlaybackError)</code>.
     </p>
   </div>

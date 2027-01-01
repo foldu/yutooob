@@ -5,6 +5,8 @@ import { SabrStreamingAdapter } from "googlevideo/sabr-streaming-adapter";
 import { ShakaPlayerAdapter } from "@/streaming/ShakaPlayerAdapter";
 import { sabrManifestType } from "@/streaming/SabrDashParser";
 import { getInnertube, resetInnertube } from "@/composables/useInnertube";
+import { findUndecodableFormats } from "@/streaming/decodableFormats";
+import { PlaybackRecovery } from "@/streaming/playbackRecovery";
 import { getContentPoToken, rejectContentPoToken } from "@/streaming/poToken";
 import { playbackDiagnostics } from "@/diagnostics/playbackDiagnostics";
 import type { ReloadPlaybackContext } from "googlevideo/protos";
@@ -202,7 +204,11 @@ export function useYoutubePlayer(
   let proxyFilter: Parameters<shaka.net.NetworkingEngine["registerRequestFilter"]>[0] | null = null;
   let manifestUrl: string | null = null;
 
-  let currentLoad: { videoId: string; controller: AbortController } | null = null;
+  let currentLoad: {
+    videoId: string;
+    controller: AbortController;
+    startTime: LoadVideoOptions["startTime"];
+  } | null = null;
   let sabrSetup: PlaybackSabrState = {
     streamingUrl: "unknown",
     poToken: "unknown",
@@ -286,6 +292,79 @@ export function useYoutubePlayer(
     playbackDiagnostics.pushEvent("error", source);
     const capture = playbackDiagnostics.capture(thrown, capturePlaybackSnapshot(), source);
     errorReport.value = capture.text;
+  }
+
+  function clearPlaybackError(): void {
+    error.value = null;
+    errorReport.value = null;
+    blockedByYouTube.value = false;
+  }
+
+  const recovery = new PlaybackRecovery({
+    element: () => mediaElement.value,
+    retry: () => {
+      playbackDiagnostics.pushEvent("state", "resuming the failed stream");
+      player.value?.retryStreaming();
+    },
+    reload: reloadStream,
+    fail: (thrown) => handlePlaybackError(thrown, "recovery"),
+    recovered: () => {
+      playbackDiagnostics.pushEvent("state", "stream recovered");
+      if (!error.value) return;
+      clearPlaybackError();
+      state.value = mediaElement.value?.paused ? "paused" : "playing";
+    },
+  });
+
+  /** Load the current video again and restore what the viewer had chosen. */
+  async function reloadStream(): Promise<boolean> {
+    const load = currentLoad;
+    if (!load) return false;
+    const { videoId, startTime } = load;
+    playbackDiagnostics.pushEvent("state", "reloading the stream");
+
+    const element = mediaElement.value;
+    // A load that failed has no position yet; it keeps the one it asked for.
+    const position = element?.currentTime;
+    const wasLoaded = loadedVideoId.value === videoId;
+    const wasPaused = element?.paused ?? false;
+    const rate = playbackRate.value;
+    const height = autoQuality.value
+      ? null
+      : qualityLevels.value.find((level) => level.id === activeQualityId.value)?.height;
+    const subtitle = subtitleTracks.value.find((track) => track.id === activeSubtitleId.value);
+    const audio = audioTracks.value.find((track) => track.id === activeAudioId.value);
+
+    if (wasLoaded) {
+      // Late errors of the broken stream would otherwise land on the new one.
+      // The element stays: iOS grants playback to the element, not the page.
+      load.controller.abort();
+      element?.pause();
+      await releaseShakaPlayer();
+      if (currentLoad !== load) return false;
+    }
+    await loadVideoAttempt(
+      videoId,
+      { startTime: position ? Promise.resolve(position) : startTime },
+      0,
+    );
+    if (loadedVideoId.value !== videoId) return false;
+    if (!wasLoaded) return true;
+
+    setPlaybackRate(rate);
+    const quality = height ? qualityLevels.value.find((level) => level.height === height) : null;
+    if (quality) selectQuality(false, quality.id);
+    const sameTrack =
+      <T extends { language: string; label: string }>(wanted: T) =>
+      (track: T) =>
+        track.language === wanted.language && track.label === wanted.label;
+    selectSubtitle((subtitle && subtitleTracks.value.find(sameTrack(subtitle))?.id) ?? null);
+    const audioId = audio && audioTracks.value.find(sameTrack(audio))?.id;
+    if (audioId !== undefined && audioId !== activeAudioId.value) selectAudio(audioId);
+
+    if (wasPaused) mediaElement.value?.pause();
+    else void mediaElement.value?.play().catch(() => {});
+    return true;
   }
 
   /** Variants the manifest offers, one entry per resolution, tallest first. */
@@ -966,6 +1045,7 @@ export function useYoutubePlayer(
   }
 
   async function loadVideo(videoId: string, loadOptions: LoadVideoOptions = {}) {
+    recovery.reset();
     return loadVideoAttempt(videoId, loadOptions, 0);
   }
 
@@ -979,12 +1059,10 @@ export function useYoutubePlayer(
     stop();
     state.value = "loading";
     loadedVideoId.value = null;
-    error.value = null;
-    errorReport.value = null;
-    blockedByYouTube.value = false;
+    clearPlaybackError();
     const controller = new AbortController();
     const { signal } = controller;
-    currentLoad = { videoId, controller };
+    currentLoad = { videoId, controller, startTime: loadOptions.startTime };
     let startupHold = false;
     const mseAvailable = hasMediaSource();
     sabrSetup = {
@@ -1091,10 +1169,8 @@ export function useYoutubePlayer(
             rebufferingGoal: 0,
             bufferingGoal: 15,
             bufferBehind: 30,
-            failureCallback: (err: any) => {
-              if (player.value !== shakaPlayer || startupHold) return;
-              handlePlaybackError(err, "streaming.failureCallback");
-            },
+            // The same failure arrives as an "error" event, handled below.
+            failureCallback: (_error: unknown) => {},
           },
         });
       }
@@ -1248,7 +1324,10 @@ export function useYoutubePlayer(
       }
 
       // 9. Generate a real DASH manifest via YouTube.js's toDash()
+      const undecodable = await findUndecodableFormats(sd.adaptive_formats);
+      if (signal.aborted) return;
       const dash = await (info as any).toDash({
+        format_filter: (format: (typeof sd.adaptive_formats)[number]) => undecodable.has(format),
         manifest_options: {
           is_sabr: true,
           captions_format: "vtt",
@@ -1267,7 +1346,18 @@ export function useYoutubePlayer(
         listeningPlayer.addEventListener("error", (event: any) => {
           const detail = event?.detail;
           if (player.value !== listeningPlayer || startupHold) return;
-          if (detail) handlePlaybackError(detail, "player.error");
+          if (!detail) return;
+          // Shaka already switched to another rendition.
+          if (detail.severity === shaka.util.Error.Severity.RECOVERABLE) {
+            playbackDiagnostics.noteRecoverable(detail);
+            return;
+          }
+          if (!loadedVideoId.value) {
+            handlePlaybackError(detail, "player.error");
+            return;
+          }
+          playbackDiagnostics.noteRecoverable(detail);
+          recovery.handleFailure(detail, detail.category === shaka.util.Error.Category.NETWORK);
         });
         listeningPlayer.addEventListener("adaptation", () => {
           if (player.value !== listeningPlayer) return;
@@ -1331,6 +1421,7 @@ export function useYoutubePlayer(
       loadedVideoId.value = videoId;
       state.value = "playing";
       playbackDiagnostics.pushEvent("state", "playing");
+      recovery.start();
     } catch (e: any) {
       if (signal.aborted) return;
       if (startupHold && startupHoldRetries < MAX_STARTUP_HOLD_RETRIES) {
@@ -1396,7 +1487,13 @@ export function useYoutubePlayer(
     });
   }
 
-  onBeforeUnmount(() => stop(true));
+  /** Stop for good, unlike the pause between two loads. */
+  function stopPlayback(release = false): void {
+    recovery.reset();
+    stop(release);
+  }
+
+  onBeforeUnmount(() => stopPlayback(true));
 
   return {
     player,
@@ -1426,7 +1523,8 @@ export function useYoutubePlayer(
     selectAudio,
     setPlaybackRate,
     togglePlay,
-    stop,
+    stop: stopPlayback,
+    retryPlayback: () => recovery.reload(),
     seekTo,
     seekBy,
     setVolume,

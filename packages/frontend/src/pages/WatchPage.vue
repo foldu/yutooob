@@ -85,6 +85,7 @@ const {
   setPlaybackRate,
   togglePlay,
   stop,
+  retryPlayback,
   seekTo,
   seekBy,
   setVolume,
@@ -746,6 +747,7 @@ watch(() => route.query.v, loadVideo, { immediate: true });
                 :message="playerError"
                 :report="playerErrorReport"
                 :blocked-by-you-tube="playerBlockedByYouTube"
+                @retry="retryPlayback"
               />
             </div>
           </div>

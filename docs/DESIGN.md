@@ -1154,6 +1154,20 @@ export function useYoutubePlayer(containerRef: Ref<HTMLElement | null>) {
 
 **Manifest strategy:** Shaka Player needs a manifest to initialise its streaming engine. For SABR, we generate a minimal in-memory DASH manifest from the available formats (just enough for Shaka to create its Stream object and start requesting segments). The actual segment data comes from the SABR interceptors, which bypass Shaka's normal HTTP fetching. The manifest only needs to list the available tracks with correct MIME types, codecs, and bandwidths — segment URLs can be placeholder values since they'll be intercepted.
 
+#### Playback recovery
+
+Phones drop connections and suspend tabs, so a failed stream is not reported
+right away (`src/streaming/playbackRecovery.ts`). The SABR adapter resends a
+request that delivers no bytes for 10 s. After that the stream is resumed with
+growing delays while the buffer keeps playing; once playback is stuck for 20 s
+the video is reloaded at the same position with a new session. The error overlay
+with **Try again** only appears when the reload fails too. Returning to the tab
+or the network starts over.
+
+On Apple devices `src/streaming/decodableFormats.ts` also drops formats the
+browser has no decoder for, because Shaka's polyfill there accepts AV1 on
+hardware without it.
+
 #### Playback error reporting
 
 A fatal playback error produces one canonical, versioned text block
