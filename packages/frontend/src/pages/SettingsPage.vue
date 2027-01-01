@@ -8,7 +8,12 @@ import { useLeaveOnOutsideClick } from "@/composables/useLeaveOnOutsideClick";
 import { useToast } from "@/composables/useToast";
 import { leavePage } from "@/lib/navigation";
 import { SEGMENT_CATEGORIES } from "@/lib/sponsorBlock";
-import { PLAYBACK_SPEEDS, QUALITY_PREFERENCES, SETTINGS_LANGUAGES } from "@/lib/settings";
+import {
+  CONTROLS_HIDE_DELAY_MS,
+  PLAYBACK_SPEEDS,
+  QUALITY_PREFERENCES,
+  SETTINGS_LANGUAGES,
+} from "@/lib/settings";
 import { useAuthStore } from "@/stores/auth";
 import { useSettingsStore } from "@/stores/settings";
 
@@ -87,6 +92,18 @@ function setDefaultSpeed(event: Event): void {
 function setPlayerStyle(event: Event): void {
   const style = selectValue(event) === "text-heavy" ? "text-heavy" : "dominik";
   void persist(() => settings.setPlayerDefault("style", style));
+}
+
+function setControlsHideDelay(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const { min, max } = CONTROLS_HIDE_DELAY_MS;
+  const delay = Math.min(max, Math.max(min, Math.round(input.valueAsNumber)));
+  if (!Number.isFinite(delay)) {
+    input.value = String(player.value.controlsHideDelayMs);
+    return;
+  }
+  input.value = String(delay);
+  void persist(() => settings.setPlayerDefault("controlsHideDelayMs", delay));
 }
 
 function setAutoPlaylist(enabled: boolean): void {
@@ -375,6 +392,34 @@ function toggleDanmaku(enabled: boolean): void {
                     <option value="dominik">Dominik</option>
                     <option value="text-heavy">Text heavy</option>
                   </select>
+                </div>
+
+                <div
+                  :class="rowClass"
+                  class="sm:flex sm:items-center sm:justify-between sm:gap-6 lg:block"
+                >
+                  <div class="min-w-0 max-w-prose">
+                    <label for="player-hide-delay" class="block text-sm font-medium leading-5">
+                      Hide controls after (ms)
+                    </label>
+                    <p class="mt-0.5 text-[13px] leading-5 text-muted-foreground">
+                      How long the controls stay up without mouse or touch input while a video
+                      plays. Between {{ CONTROLS_HIDE_DELAY_MS.min }} and
+                      {{ CONTROLS_HIDE_DELAY_MS.max }}.
+                    </p>
+                  </div>
+                  <input
+                    id="player-hide-delay"
+                    type="number"
+                    inputmode="numeric"
+                    :class="selectClass"
+                    class="pr-3"
+                    :min="CONTROLS_HIDE_DELAY_MS.min"
+                    :max="CONTROLS_HIDE_DELAY_MS.max"
+                    step="100"
+                    :value="player.controlsHideDelayMs"
+                    @change="setControlsHideDelay"
+                  />
                 </div>
 
                 <div class="flex items-center justify-between gap-4" :class="rowClass">

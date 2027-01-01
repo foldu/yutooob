@@ -724,6 +724,7 @@ watch(() => route.query.v, loadVideo, { immediate: true });
                 :compact="docked"
                 :theater="theaterMode"
                 :variant="settings.player.style"
+                :hide-delay-ms="settings.player.controlsHideDelayMs"
                 :fullscreen="fullscreenActive"
                 @toggle-play="togglePlay"
                 @previous="playPlaylistVideo(previousVideo)"

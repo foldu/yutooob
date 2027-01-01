@@ -19,6 +19,7 @@ const DEFAULT_SETTINGS = {
     autoPlaylist: false,
     relatedVideos: true,
     style: "dominik",
+    controlsHideDelayMs: 3000,
   },
   comments: {
     danmaku: false,
@@ -80,6 +81,7 @@ test.describe("Settings API", () => {
         autoPlaylist: true,
         relatedVideos: true,
         style: "dominik",
+        controlsHideDelayMs: 3000,
       },
       comments: { danmaku: true },
     });
@@ -123,6 +125,14 @@ test.describe("Settings API", () => {
       body: { player: { subtitles: "English, please" } },
     });
     expect(badLanguage.status).toBe(400);
+
+    for (const controlsHideDelayMs of [100, 30_001, 1500.5]) {
+      const badDelay = await callApi(page, "/settings", {
+        method: "PUT",
+        body: { player: { controlsHideDelayMs } },
+      });
+      expect(badDelay.status).toBe(400);
+    }
   });
 
   test("maps the legacy standard style to text-heavy", async ({ page }) => {

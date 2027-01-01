@@ -70,6 +70,8 @@ const props = defineProps<{
   theater?: boolean;
   /** Control layout; defaults to the Dominik bar. */
   variant?: PlayerStyle;
+  /** Milliseconds without input before the controls hide during playback. */
+  hideDelayMs?: number;
   /** Playback surface is fullscreen, including iOS native or CSS fallback mode. */
   fullscreen?: boolean;
   /** Chapters YouTube provides for the video; empty when it has none. */
@@ -341,7 +343,7 @@ function showControls(): void {
       controlsVisible.value = false;
       // A hint belongs to a button that just faded away.
       hint.value = null;
-    }, 3_000);
+    }, props.hideDelayMs ?? 3_000);
   }
 }
 

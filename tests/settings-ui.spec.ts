@@ -211,6 +211,30 @@ test.describe("Settings page", () => {
     await expect(danmaku).toBeChecked();
   });
 
+  test("the controls hide delay is saved in ms and kept in range", async ({ page }) => {
+    // The session check reloads the settings when it answers and would reset
+    // anything typed before.
+    const session = page.waitForResponse("**/api/auth/me");
+    await page.goto("/settings");
+    await session;
+    const delay = page.getByLabel("Hide controls after (ms)");
+    await expect(delay).toHaveValue("3000");
+
+    const stored = () =>
+      page.evaluate(
+        (key) => JSON.parse(localStorage.getItem(key) ?? "null")?.player?.controlsHideDelayMs,
+        SETTINGS_STORAGE_KEY,
+      );
+    await delay.fill("1500");
+    await delay.press("Enter");
+    await expect.poll(stored).toBe(1500);
+
+    await delay.fill("10");
+    await delay.press("Enter");
+    await expect(delay).toHaveValue("500");
+    await expect.poll(stored).toBe(500);
+  });
+
   test("a stored Standard style is read as Text heavy", async ({ page }) => {
     await page.addInitScript((key) => {
       localStorage.setItem(key, JSON.stringify({ player: { style: "standard" } }));

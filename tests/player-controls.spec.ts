@@ -720,4 +720,21 @@ test.describe("Player controls", () => {
       .toBeGreaterThan(89);
     await expect(label).toContainText("Chapter 2 of 3");
   });
+
+  test("the controls hide after the delay from the settings", async ({ page }) => {
+    test.setTimeout(120_000);
+    await page.addInitScript(() =>
+      localStorage.setItem(
+        "yutooob.settings.v1",
+        JSON.stringify({ player: { controlsHideDelayMs: 8_000 } }),
+      ),
+    );
+    await openPlayer(page);
+    const bar = page.getByTestId("player-seek").locator("..");
+
+    await page.mouse.move(600, 480);
+    await page.waitForTimeout(4_000);
+    await expect(bar).toHaveCSS("opacity", "1");
+    await expect(bar).toHaveCSS("opacity", "0", { timeout: 8_000 });
+  });
 });

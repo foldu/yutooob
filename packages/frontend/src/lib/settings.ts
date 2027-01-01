@@ -36,6 +36,8 @@ export interface PlayerDefaults {
   relatedVideos: boolean;
   /** Player control layout: the default Dominik bar or the text-heavy bar. */
   style: PlayerStyle;
+  /** Milliseconds without input before the controls hide during playback. */
+  controlsHideDelayMs: number;
 }
 
 export interface CommentPreferences {
@@ -59,6 +61,8 @@ export const SETTING_CATEGORIES: readonly string[] = SEGMENT_CATEGORIES.map(
 
 /** Quality caps the settings page offers; `auto` lets Shaka decide. */
 export const QUALITY_PREFERENCES = ["auto", "1080p", "720p", "480p", "360p"] as const;
+
+export const CONTROLS_HIDE_DELAY_MS = { default: 3_000, min: 500, max: 30_000 } as const;
 
 export const PLAYER_STYLES = ["dominik", "text-heavy"] as const;
 export type PlayerStyle = (typeof PLAYER_STYLES)[number];
@@ -105,6 +109,12 @@ function isLanguage(value: unknown): value is string {
   return typeof value === "string" && LANGUAGE_PATTERN.test(value);
 }
 
+function normaliseHideDelay(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return CONTROLS_HIDE_DELAY_MS.default;
+  const { min, max } = CONTROLS_HIDE_DELAY_MS;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
 function normalisePlaybackRate(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return 1;
   // Snap to the ladder the player offers, and keep it in range.
@@ -126,6 +136,7 @@ export function defaultPreferences(): Preferences {
       autoPlaylist: false,
       relatedVideos: true,
       style: "dominik",
+      controlsHideDelayMs: CONTROLS_HIDE_DELAY_MS.default,
     },
     comments: { danmaku: false },
   };
@@ -163,6 +174,7 @@ export function normalisePreferences(value: unknown): Preferences {
     autoPlaylist?: unknown;
     relatedVideos?: unknown;
     style?: unknown;
+    controlsHideDelayMs?: unknown;
   };
 
   return {
@@ -192,6 +204,7 @@ export function normalisePreferences(value: unknown): Preferences {
       // "standard" is the old value for the text-heavy layout.
       style:
         player.style === "text-heavy" || player.style === "standard" ? "text-heavy" : "dominik",
+      controlsHideDelayMs: normaliseHideDelay(player.controlsHideDelayMs),
     },
     comments: { danmaku: comments.danmaku === true },
   };

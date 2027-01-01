@@ -37,6 +37,8 @@ export interface UserSettings {
     relatedVideos: boolean;
     /** Player control layout: the default Dominik bar or the text-heavy bar. */
     style: PlayerStyle;
+    /** Milliseconds without input before the controls hide during playback. */
+    controlsHideDelayMs: number;
   };
   /** Comment presentation preferences. */
   comments: {
@@ -47,6 +49,8 @@ export interface UserSettings {
 
 export const QUALITY_PREFERENCES = ["auto", "1080p", "720p", "480p", "360p"] as const;
 export type QualityPreference = (typeof QUALITY_PREFERENCES)[number];
+
+export const CONTROLS_HIDE_DELAY_MS = { default: 3_000, min: 500, max: 30_000 } as const;
 
 export const PLAYER_STYLES = ["dominik", "text-heavy"] as const;
 export type PlayerStyle = (typeof PLAYER_STYLES)[number];
@@ -75,6 +79,7 @@ export function defaultSettings(): UserSettings {
       autoPlaylist: false,
       relatedVideos: true,
       style: "dominik",
+      controlsHideDelayMs: CONTROLS_HIDE_DELAY_MS.default,
     },
     comments: { danmaku: false },
   };
@@ -113,6 +118,12 @@ export const settingsBodySchema = z.object({
       autoPlaylist: z.boolean().default(false),
       relatedVideos: z.boolean().default(true),
       style: playerStyleSchema,
+      controlsHideDelayMs: z
+        .number()
+        .int()
+        .min(CONTROLS_HIDE_DELAY_MS.min)
+        .max(CONTROLS_HIDE_DELAY_MS.max)
+        .default(CONTROLS_HIDE_DELAY_MS.default),
     })
     .default({
       quality: "auto",
@@ -125,6 +136,7 @@ export const settingsBodySchema = z.object({
       autoPlaylist: false,
       relatedVideos: true,
       style: "dominik",
+      controlsHideDelayMs: CONTROLS_HIDE_DELAY_MS.default,
     }),
   comments: z
     .object({
@@ -158,6 +170,7 @@ export function normaliseSettings(value: unknown): UserSettings {
       autoPlaylist: parsed.player.autoPlaylist,
       relatedVideos: parsed.player.relatedVideos,
       style: parsed.player.style,
+      controlsHideDelayMs: parsed.player.controlsHideDelayMs,
     },
     comments: {
       danmaku: parsed.comments.danmaku,
