@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Yutooob",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "li.home.5kw.yutooob",
   "build": {
     "frontendDist": "../../frontend/dist"
